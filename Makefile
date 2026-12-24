@@ -57,5 +57,10 @@ BamExtractor.o: BamExtractor.cpp alignments.hpp defs.h SeqSet.hpp
 FastqExtractor.o: FastqExtractor.cpp ReadFiles.hpp defs.h SeqSet.hpp BarcodeCorrector.hpp SimpleVector.hpp
 #Alignment.o: Alignment.cpp Alignment.h SimpleVector.h defs.h StatsTests.h KmerTree.h ReadSet.h KmerIndex.h poa.h
 
+# Compares bam-extractor's one-pass extraction with the two-pass one; the bundled samtools builds the test BAM.
+test: bam-extractor
+	$(MAKE) -C samtools-0.1.19
+	perl tests/test_bam_extractor.pl $(htslib)
+
 clean:
 	rm -f *.o *.gch genotyper analyzer bam-extractor fastq-extractor

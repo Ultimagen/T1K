@@ -11,6 +11,9 @@
 
 #include <map>
 #include <string>
+#include <vector>
+#include <utility>
+#include <algorithm>
 #include <assert.h>
 #include <iostream>
 #include <stdlib.h>
@@ -42,6 +45,10 @@ private:
 	bam_header_t *bHdr ;
 #endif
 	bam1_t *b ;
+#ifdef HTSLIB
+	hts_idx_t *idx ;
+	hts_itr_t *itr ;
+#endif
 
 	char fileName[1024] ;
 	bool opened ;	
@@ -96,6 +103,10 @@ public:
 	Alignments() 
 	{ 
 		b = NULL ; 
+#ifdef HTSLIB
+		idx = NULL ;
+		itr = NULL ;
+#endif
 		opened = false ; 
 		atBegin = true ;
 		atEnd = false ;
@@ -139,6 +150,7 @@ public:
 	void Close()
 	{
 #ifdef HTSLIB
+			ClearRegions() ;
 			sam_close( fpSam ) ;
 #else
 			samclose( fpSam ) ;
@@ -194,7 +206,7 @@ public:
 				b = bam_init1() ;
 
 #ifdef HTSLIB
-				if ( sam_read1( fpSam, bHdr, b ) <= 0 )
+				if ( ( itr ? sam_itr_next( fpSam, itr, b ) : sam_read1( fpSam, bHdr, b ) ) <= 0 )
 #else
 				if ( samread( fpSam, b ) <= 0 )
 #endif
@@ -318,6 +330,71 @@ public:
 	{
 		return b->core.tid ; 
 	}
+
+	int64_t GetPos()
+	{
+		return b->core.pos ;
+	}
+
+	// Unlike GetMatePosition, also reports an unmapped mate placed next to this read.
+	void GetMatePlacement( int &chrId, int64_t &pos )
+	{
+		chrId = b->core.mtid ;
+		pos = b->core.mpos ;
+	}
+
+	// Gives the current record to the caller, who frees it with bam_destroy1; Next() starts a new one.
+	bam1_t *TakeRecord()
+	{
+		bam1_t *r = b ;
+		b = NULL ;
+		return r ;
+	}
+
+	// Makes r the current record, so the accessors read it, and returns the previous one. Swap back before Next().
+	bam1_t *SwapRecord( bam1_t *r )
+	{
+		bam1_t *previous = b ;
+		b = r ;
+		return previous ;
+	}
+
+#ifdef HTSLIB
+	// Makes Next() return the records overlapping [beg, end) of chrId, in file order.
+	// Needs a coordinate-sorted file with an index; returns false otherwise.
+	bool QueryRegion( int chrId, int64_t beg, int64_t end )
+	{
+		if ( itr )
+			hts_itr_destroy( itr ) ;
+		itr = NULL ;
+		if ( !idx )
+		{
+			if ( !strstr( sam_hdr_str( bHdr ), "SO:coordinate" ) )
+				return false ;
+			idx = sam_index_load( fpSam, fileName ) ;
+			if ( !idx )
+				return false ;
+		}
+		itr = sam_itr_queryi( idx, chrId, beg, end ) ;
+		return itr != NULL ;
+	}
+
+	void ClearRegions()
+	{
+		if ( itr )
+			hts_itr_destroy( itr ) ;
+		if ( idx )
+			hts_idx_destroy( idx ) ;
+		itr = NULL ;
+		idx = NULL ;
+	}
+#else
+	// No index support in the samtools build.
+	bool QueryRegion( int, int64_t, int64_t )
+	{
+		return false ;
+	}
+#endif
 
 	char* GetChromName( int tid )
 	{
