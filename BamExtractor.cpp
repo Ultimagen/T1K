@@ -69,8 +69,7 @@ struct _interval
 	}
 } ;
 
-// Where a record is in file order. The first pass and an index query see the same records at one position,
-// so both give a record the same key.
+// Where a record is in file order.
 struct _orderKey
 {
 	int rank ; // chrom id; INT_MAX for records without a position
@@ -84,6 +83,30 @@ struct _orderKey
 		if ( pos != b.pos )
 			return pos < b.pos ;
 		return idx < b.idx ;
+	}
+} ;
+
+// Gives the records of one read through the file, or through one index query, their keys. Both see the same records
+// at one position, so a record gets the same key from either. Needs every record, also the secondary ones.
+struct _orderKeyCounter
+{
+	int chrId ;
+	int64_t pos ;
+	int64_t idx ;
+
+	_orderKeyCounter(): chrId( -2 ), pos( -2 ), idx( 0 ) {}
+
+	struct _orderKey Next( int recordChrId, int64_t recordPos )
+	{
+		idx = ( recordChrId == chrId && recordPos == pos ) ? idx + 1 : 0 ;
+		chrId = recordChrId ;
+		pos = recordPos ;
+
+		struct _orderKey key ;
+		key.rank = ( chrId < 0 ) ? INT_MAX : chrId ;
+		key.pos = ( chrId < 0 ) ? -1 : pos ;
+		key.idx = idx ;
+		return key ;
 	}
 } ;
 
@@ -914,6 +937,26 @@ void KeepMate( struct _target &t, const std::string &name, bool firstMate, char 
 	++t.outputCnt ;
 }
 
+// --mateBuffer: gives the current primary record to every target; returns whether any of them has its read.
+bool KeepMateInTargets( std::vector<struct _target> &targets, const std::string &name, Alignments &alignments,
+	const struct _orderKey &key )
+{
+	bool isCandidate = false ;
+	for ( size_t i = 0 ; i < targets.size() ; ++i )
+	{
+		if ( targets[i].candidates.find( name ) == targets[i].candidates.end() )
+			continue ;
+		if ( !isCandidate )
+		{
+			alignments.GetReadSeq( buffer ) ;
+			alignments.GetQual( bufferQual ) ;
+			isCandidate = true ;
+		}
+		KeepMate( targets[i], name, alignments.IsFirstMate(), buffer, bufferQual, key ) ;
+	}
+	return isCandidate ;
+}
+
 // A primary record the first pass already read, kept in case its read becomes a candidate later.
 struct _heldRecord
 {
@@ -967,7 +1010,7 @@ void ClearMateBuffer( struct _mateBuffer &mb )
 // --mateBuffer, after the first pass looked at the current record: give the new candidates their mates read
 // so far, give the current record to the candidates it belongs to, and keep it for later candidates.
 void CatchMates( std::vector<struct _target> &targets, Alignments &alignments, struct _mateBuffer &mb,
-	int mateIdLen, int64_t idx )
+	int mateIdLen, const struct _orderKey &key )
 {
 	for ( size_t i = 0 ; i < newCandidates.size() ; ++i )
 	{
@@ -990,28 +1033,10 @@ void CatchMates( std::vector<struct _target> &targets, Alignments &alignments, s
 	struct _heldRecord h ;
 	h.name = alignments.GetReadId() ;
 	TrimName( h.name, mateIdLen ) ;
-	int chrId = alignments.GetChromId() ;
-	h.key.rank = ( chrId < 0 ) ? INT_MAX : chrId ;
-	h.key.pos = ( chrId < 0 ) ? -1 : alignments.GetPos() ;
-	h.key.idx = idx ;
+	h.key = key ;
+	bool isCandidate = KeepMateInTargets( targets, h.name, alignments, key ) ;
 
-	bool isCandidate = false ;
-	bool loaded = false ;
-	for ( size_t i = 0 ; i < targets.size() ; ++i )
-	{
-		if ( targets[i].candidates.find( h.name ) == targets[i].candidates.end() )
-			continue ;
-		isCandidate = true ;
-		if ( !loaded )
-		{
-			alignments.GetReadSeq( buffer ) ;
-			alignments.GetQual( bufferQual ) ;
-			loaded = true ;
-		}
-		KeepMate( targets[i], h.name, alignments.IsFirstMate(), buffer, bufferQual, h.key ) ;
-	}
-
-	if ( chrId >= 0 )
+	if ( alignments.GetChromId() >= 0 )
 	{
 		while ( !mb.ring.empty() && ( mb.ring.front().key.rank != h.key.rank
 				|| mb.ring.front().key.pos < h.key.pos - mateWindow ) )
@@ -1063,38 +1088,17 @@ int FetchMates( std::vector<struct _target> &targets, Alignments &alignments, in
 		if ( !alignments.QueryRegion( chrId, beg, end ) )
 			return -1 ;
 		++regionCnt ;
-		int64_t lastPos = -1, idxAtPos = 0 ;
+		struct _orderKeyCounter keyCounter ;
 		while ( alignments.Next() )
 		{
 			if ( alignments.GetPos() < beg ) // overlaps the region but starts before it; its position has its own region
 				continue ;
-			int64_t pos = alignments.GetPos() ;
-			if ( pos != lastPos )
-				idxAtPos = -1 ;
-			++idxAtPos ;
-			lastPos = pos ;
+			struct _orderKey key = keyCounter.Next( alignments.GetChromId(), alignments.GetPos() ) ;
 			if ( !alignments.IsPrimary() )
 				continue ;
 			std::string name( alignments.GetReadId() ) ;
 			TrimName( name, mateIdLen ) ;
-			struct _orderKey key ;
-			key.rank = alignments.GetChromId() ;
-			key.pos = alignments.GetPos() ;
-			key.idx = idxAtPos ;
-			bool loaded = false ;
-			for ( size_t t = 0 ; t < targets.size() ; ++t )
-			{
-				std::map<std::string, struct _candidate>::iterator it = targets[t].candidates.find( name ) ;
-				if ( it == targets[t].candidates.end() || it->second.complete )
-					continue ;
-				if ( !loaded )
-				{
-					alignments.GetReadSeq( buffer ) ;
-					alignments.GetQual( bufferQual ) ;
-					loaded = true ;
-				}
-				KeepMate( targets[t], name, alignments.IsFirstMate(), buffer, bufferQual, key ) ;
-			}
+			KeepMateInTargets( targets, name, alignments, key ) ;
 		}
 	}
 	return regionCnt ;
@@ -1313,8 +1317,7 @@ int main( int argc, char *argv[] )
 		mateBuffer = false ;
 	}
 	struct _mateBuffer mb ;
-	int lastChrId = -2 ;
-	int64_t lastPos = -2, idxAtPos = 0 ;
+	struct _orderKeyCounter keyCounter ;
 	// assuming the input is sorted by coordinate.
 	while ( alignments.Next() )
 	{
@@ -1325,17 +1328,7 @@ int main( int argc, char *argv[] )
 				return EXIT_FAILURE ;
 		}
 		if ( mateBuffer )
-		{
-			int chrId = alignments.GetChromId() ;
-			int64_t pos = alignments.GetPos() ;
-			if ( chrId == lastChrId && pos == lastPos )
-				++idxAtPos ;
-			else
-				idxAtPos = 0 ;
-			lastChrId = chrId ;
-			lastPos = pos ;
-			CatchMates( targets, alignments, mb, mateIdLen, idxAtPos ) ;
-		}
+			CatchMates( targets, alignments, mb, mateIdLen, keyCounter.Next( alignments.GetChromId(), alignments.GetPos() ) ) ;
 	}
 
 	if ( threadCnt > 1 )

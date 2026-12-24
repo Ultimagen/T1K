@@ -388,6 +388,12 @@ public:
 		itr = NULL ;
 		idx = NULL ;
 	}
+#else
+	// No index support in the samtools build.
+	bool QueryRegion( int, int64_t, int64_t )
+	{
+		return false ;
+	}
 #endif
 
 	char* GetChromName( int tid )
